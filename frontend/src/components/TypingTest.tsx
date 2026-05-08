@@ -51,12 +51,15 @@ function buildPrompt(mode: TestMode, theme: string): string {
       `Just plain lowercase words separated by single spaces. About 120 words.`,
     punctuation:
       `Write a short continuous story about ${t}. ` +
-      `Use natural sentences with proper punctuation (commas, periods, exclamation marks) and capitalization. ` +
-      `Output ONLY the story, no titles, no headings, no extra commentary. About 120 words.`,
+      `Use rich punctuation throughout — include commas, periods, semicolons, exclamation marks, and question marks. ` +
+      `Capitalize the first word of every sentence and proper nouns. No numbers at all. ` +
+      `Example style: "The old knight rode swiftly; his armor gleamed in the moonlight. ` +
+      `Castles loomed ahead, dark and foreboding. Would he make it in time?" ` +
+      `Output ONLY the story itself, about 120 words.`,
     numbers:
       `Write a short continuous story about ${t} that naturally includes numbers (dates, counts, ages, distances, times). ` +
-      `Use proper punctuation and capitalization. ` +
-      `Output ONLY the story, no titles or commentary. About 120 words.`,
+      `Use proper punctuation and capitalization. No extra labels or commentary. ` +
+      `Output ONLY the story, about 120 words.`,
   };
 
   return base[mode];
@@ -470,7 +473,7 @@ export default function TypingTest() {
       const res = await fetch(BACKEND_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt }),
+        body: JSON.stringify({ prompt, mode: activeMode }),
       });
       if (!res.ok) throw new Error(`Backend returned ${res.status}`);
       const data = await res.json();

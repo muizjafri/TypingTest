@@ -3,9 +3,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from transformers import AutoTokenizer, AutoModelForCausalLM
-import torch
+from dotenv import load_dotenv
+from groq import Groq
 import os
+import re
+
+# Load .env before anything else
+load_dotenv()
 
 app = FastAPI()
 
@@ -17,56 +21,82 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-print("Loading TinyLlama model and tokenizer...")
-tokenizer = AutoTokenizer.from_pretrained("TinyLlama/TinyLlama-1.1B-Chat-v1.0")
-model = AutoModelForCausalLM.from_pretrained(
-    "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
-    torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
-    device_map="auto"
-)
-print(f"Model loaded successfully! Using device: {model.device}")
+# ─── Groq client ──────────────────────────────────────────────────────────────
+
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+if not GROQ_API_KEY:
+    raise RuntimeError("GROQ_API_KEY not found. Make sure your .env file exists in the backend folder.")
+
+client = Groq(api_key=GROQ_API_KEY)
+MODEL = "llama-3.3-70b-versatile"
+
+print(f"Groq client ready. Using model: {MODEL}")
 
 
 # ─── Pydantic models ──────────────────────────────────────────────────────────
 
 class GenerateRequest(BaseModel):
     prompt: str
+    mode: str = "words"  # words | punctuation | numbers
 
 class GenerateResponse(BaseModel):
     text: str
 
 
-# ─── API routes (must be defined BEFORE static files mount) ──────────────────
+# ─── API routes ───────────────────────────────────────────────────────────────
 
 @app.post("/generate", response_model=GenerateResponse)
 async def generate_words(request: GenerateRequest):
     try:
-        messages = [{"role": "user", "content": request.prompt}]
+        completion = client.chat.completions.create(
+            model=MODEL,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a text generator for a typing test. "
+                        "Output ONLY the requested text — no introductions, no labels, "
+                        "no phrases like 'here is', 'sure', 'certainly', 'sentence 1:', "
+                        "no quotation marks around the output, no commentary. "
+                        "Start the text immediately and nothing else."
+                    )
+                },
+                {
+                    "role": "user",
+                    "content": request.prompt
+                }
+            ],
+            temperature=0.8,
+            max_tokens=400,
+        )
 
-        input_ids = tokenizer.apply_chat_template(
-            messages,
-            add_generation_prompt=True,
-            tokenize=True,
-            return_tensors="pt",
-        ).to(model.device)
-        inputs = {"input_ids": input_ids}
+        generated_text = completion.choices[0].message.content.strip()
 
-        with torch.no_grad():
-            outputs = model.generate(
-                **inputs,
-                max_new_tokens=2000,
-                temperature=0.7,
-                do_sample=True,
-                top_p=0.9,
-                repetition_penalty=1.2,
-                pad_token_id=tokenizer.eos_token_id
-            )
+        # Strip common preamble the model sneaks in
+        cleaned = re.sub(
+            r"(sentence\s*\d+\s*:|paragraph\s*\d*\s*:|sure[,!.]?|certainly[,!.]?|"
+            r"of course[,!.]?|here( is| are|'s)[^:\n]*:|example[:\s]+|output[:\s]+|"
+            r"text[:\s]+|story[:\s]+|note[:\s]+)",
+            " ", generated_text, flags=re.IGNORECASE
+        ).strip()
 
-        generated_tokens = outputs[0][input_ids.shape[-1]:]
-        generated_text = tokenizer.decode(generated_tokens, skip_special_tokens=True)
-        cleaned_text = " ".join(generated_text.split())
+        # Mode-specific character enforcement
+        if request.mode == "words":
+            # Lowercase only, no punctuation, no numbers
+            cleaned = cleaned.lower()
+            cleaned = re.sub(r"[^a-z\s]", " ", cleaned)
+        elif request.mode == "numbers":
+            # Letters, numbers, basic punctuation
+            cleaned = re.sub(r"[^a-zA-Z0-9\s.,!?'\-]", " ", cleaned)
+        else:
+            # Punctuation mode: letters + punctuation, no numbers
+            cleaned = re.sub(r"[^a-zA-Z\s.,!?'\";\-]", " ", cleaned)
 
-        print(f"Generated {len(cleaned_text.split())} words")
+        # Collapse whitespace and cap at 250 words
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        cleaned_text = " ".join(cleaned.split()[:250])
+
+        print(f"Generated {len(cleaned_text.split())} words | mode={request.mode}")
         return GenerateResponse(text=cleaned_text)
 
     except Exception as e:
@@ -76,11 +106,7 @@ async def generate_words(request: GenerateRequest):
 
 @app.get("/health")
 async def health_check():
-    return {
-        "status": "healthy",
-        "model": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
-        "device": str(model.device)
-    }
+    return {"status": "healthy", "model": MODEL, "provider": "Groq"}
 
 
 # ─── Serve React frontend ─────────────────────────────────────────────────────
@@ -88,17 +114,13 @@ async def health_check():
 BUILD_DIR = os.path.join(os.path.dirname(__file__), "..", "frontend", "build")
 
 if os.path.exists(BUILD_DIR):
-    # Serve static assets (JS, CSS, images)
     app.mount("/static", StaticFiles(directory=os.path.join(BUILD_DIR, "static")), name="static")
 
-    # Catch-all: serve index.html for any unmatched route (React Router support)
     @app.get("/{full_path:path}")
     async def serve_react(full_path: str):
-        index = os.path.join(BUILD_DIR, "index.html")
-        return FileResponse(index)
+        return FileResponse(os.path.join(BUILD_DIR, "index.html"))
 else:
-    print("⚠  No frontend/build folder found. Run 'npm run build' inside the frontend folder.")
-    print("   Until then, only the API endpoints are available.")
+    print("⚠  No frontend/build found. Run 'npm run build' in the frontend folder.")
 
 
 # ─── Entry point ──────────────────────────────────────────────────────────────
